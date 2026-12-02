@@ -2,7 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import sql from 'mssql';
 import { pool } from '../db.js';
 import { config } from '../config.js';
-import { authPreHandler, buildWhere, makeReq, parseAreas, C, DOWN_TYPES, r2 } from '../helpers.js';
+import { authPreHandler, buildWhere, makeReq, parseAreas, C, DOWN_TYPES, r2, type SqlParam } from '../helpers.js';
+import type { OracleRow } from '../db-oracle.js';
 import { getOracleHistorical, oracleRowToMssqlFormat } from './ora-util.js';
 
 const v = () => config.view;
@@ -10,6 +11,45 @@ const v = () => config.view;
 // Contains-match for LIKE: escape the wildcard characters so user input is matched literally.
 function likeContains(s: string): string {
   return `%${s.replace(/[\\%_[]/g, m => '\\' + m)}%`;
+}
+
+// Event filters shared by /events and /detail. Same semantics in both:
+// machine / symptom / cause match exactly; lot / die / package match by contains.
+type EvtFilters = { machine?: string; symptom?: string; cause?: string; lot_no?: string; die_mask?: string; package_type?: string };
+
+// Appends the event filters to a WHERE clause built by buildWhere().
+function withEventFilters(base: { where: string; params: SqlParam[] }, f: EvtFilters): { where: string; params: SqlParam[] } {
+  let where = base.where;
+  const params = [...base.params];
+  const eq = (name: string, col: string, val?: string) => {
+    if (!val) return;
+    where += ` AND ${col} = @${name}`;
+    params.push({ name, type: sql.VarChar, value: val });
+  };
+  const like = (name: string, col: string, val?: string) => {
+    if (!val) return;
+    where += ` AND ${col} LIKE @${name} ESCAPE '\\'`;
+    params.push({ name, type: sql.VarChar, value: likeContains(val) });
+  };
+  eq('f_machine', `RTRIM(LTRIM([${C.MID}]))`, f.machine?.trim());
+  eq('f_symptom', `[${C.SYM}]`, f.symptom);
+  eq('f_cause', `[${C.CAUSE}]`, f.cause);
+  like('f_lot', '[lot_no]', f.lot_no);
+  like('f_die', '[mpc]', f.die_mask);
+  like('f_pkg', '[Package Type]', f.package_type);
+  return { where, params };
+}
+
+// In-memory equivalent of withEventFilters() for Oracle (ISO/FS) rows.
+function oracleMatches(r: OracleRow, f: EvtFilters): boolean {
+  const has = (s: unknown, needle: string) => String(s ?? '').toLowerCase().includes(needle.toLowerCase());
+  if (f.machine && String(r.machine_id ?? '').trim() !== f.machine.trim()) return false;
+  if (f.symptom && r.symptom !== f.symptom) return false;
+  if (f.cause && r.cause !== f.cause) return false;
+  if (f.lot_no && !has(r.lot_no, f.lot_no)) return false;
+  if (f.die_mask && !has(r.die_mask, f.die_mask)) return false;
+  if (f.package_type && !has(r.package_type, f.package_type)) return false;
+  return true;
 }
 
 function pivotMachinesByReason(
@@ -35,17 +75,20 @@ export default async function downtimeRoutes(app: FastifyInstance) {
     Querystring: {
       job_types?: string; start?: string; end?: string;
       areas?: string; shift?: string; reason_col?: string; limit?: string;
+      machine?: string; symptom?: string; cause?: string;
+      lot_no?: string; die_mask?: string; package_type?: string;
     }
   }>('/api/v1/downtime/detail', { preHandler: authPreHandler }, async (req, reply) => {
-    const { job_types, start, end, areas: areasQs, shift, reason_col } = req.query;
+    const { job_types, start, end, areas: areasQs, shift, reason_col, machine, symptom, cause, lot_no, die_mask, package_type } = req.query;
     const areaList = parseAreas(areasQs);
+    const evtFilters: EvtFilters = { machine, symptom, cause, lot_no, die_mask, package_type };
 
-    // Fetch Oracle data for ISO/FS areas
-    const oracleRows = getOracleHistorical(areaList, start, end, shift);
+    // Fetch Oracle data for ISO/FS areas; apply the same event filters in memory
+    const oracleRows = getOracleHistorical(areaList, start, end, shift).filter(r => oracleMatches(r, evtFilters));
     const oracleMssqlFormat = oracleRows.map(oracleRowToMssqlFormat);
 
     const limit   = Math.min(Math.max(parseInt(req.query.limit ?? '20') || 20, 5), 50);
-    const { where, params } = buildWhere({ start, end, areas: areasQs, shift });
+    const { where, params } = withEventFilters(buildWhere({ start, end, areas: areasQs, shift }), evtFilters);
     const reasonC = reason_col === 'des_job' ? C.SYM : C.CAUSE;
     const jtList  = job_types ? job_types.split(',').map(j => j.trim()).filter(Boolean) : [...DOWN_TYPES];
     const jtIn    = jtList.map(j => `'${j}'`).join(', ');
