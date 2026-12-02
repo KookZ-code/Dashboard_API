@@ -7,6 +7,11 @@ import { getOracleHistorical, oracleRowToMssqlFormat } from './ora-util.js';
 
 const v = () => config.view;
 
+// Contains-match for LIKE: escape the wildcard characters so user input is matched literally.
+function likeContains(s: string): string {
+  return `%${s.replace(/[\\%_[]/g, m => '\\' + m)}%`;
+}
+
 function pivotMachinesByReason(
   rows: Array<{ code_machine: string; area: string; reason: string; hours: number }>,
   topN = 30,
@@ -257,9 +262,10 @@ export default async function downtimeRoutes(app: FastifyInstance) {
     Querystring: {
       job_types?: string; start?: string; end?: string; areas?: string; shift?: string;
       machine?: string; symptom?: string; cause?: string; tech?: string; limit?: string;
+      lot_no?: string; die_mask?: string; package_type?: string;
     }
   }>('/api/v1/downtime/events', { preHandler: authPreHandler }, async (req, reply) => {
-    const { job_types, start, end, areas, shift, machine, symptom, cause, tech } = req.query;
+    const { job_types, start, end, areas, shift, machine, symptom, cause, tech, lot_no, die_mask, package_type } = req.query;
     const limit = Math.min(Math.max(parseInt(req.query.limit ?? '500') || 500, 50), 2000);
     const { where, params } = buildWhere({ start, end, areas, shift });
     const jtList = job_types
@@ -267,14 +273,24 @@ export default async function downtimeRoutes(app: FastifyInstance) {
       : ['M/C DOWN', 'ENGINEERING DOWN', 'FACILITY DOWN', 'SETUP', 'SETUP BY OPERATOR', 'CONVERT', 'CLEAN MOLD', 'CHANGE CAP', 'PM'];
     const jtIn = jtList.map(j => `'${j}'`).join(', ');
 
-    const evReq = makeReq(params);
+    // Collect filter values once; the same bindings feed both the page query and the real COUNT.
+    const extraBinds: Array<[string, string]> = [];
     let extra = `AND [${C.JT}] IN (${jtIn})`;
-    if (machine) { extra += ` AND RTRIM(LTRIM([${C.MID}])) = @evt_machine`; evReq.input('evt_machine', sql.VarChar, machine); }
-    if (symptom) { extra += ` AND [${C.SYM}] = @evt_symptom`;               evReq.input('evt_symptom', sql.VarChar, symptom); }
-    if (cause)   { extra += ` AND [${C.CAUSE}] = @evt_cause`;                evReq.input('evt_cause',   sql.VarChar, cause); }
-    if (tech)    { extra += ` AND ISNULL(by_perform,by_ack) = @evt_tech`;    evReq.input('evt_tech',    sql.VarChar, tech); }
+    if (machine) { extra += ` AND RTRIM(LTRIM([${C.MID}])) = @evt_machine`; extraBinds.push(['evt_machine', machine]); }
+    if (symptom) { extra += ` AND [${C.SYM}] = @evt_symptom`;               extraBinds.push(['evt_symptom', symptom]); }
+    if (cause)   { extra += ` AND [${C.CAUSE}] = @evt_cause`;                extraBinds.push(['evt_cause', cause]); }
+    if (tech)    { extra += ` AND ISNULL(by_perform,by_ack) = @evt_tech`;    extraBinds.push(['evt_tech', tech]); }
+    // lot / die / package: contains-match (LIKE), not exact
+    if (lot_no)       { extra += ` AND [lot_no] LIKE @evt_lot ESCAPE '\\'`;         extraBinds.push(['evt_lot', likeContains(lot_no)]); }
+    if (die_mask)     { extra += ` AND [mpc] LIKE @evt_die ESCAPE '\\'`;            extraBinds.push(['evt_die', likeContains(die_mask)]); }
+    if (package_type) { extra += ` AND [Package Type] LIKE @evt_pkg ESCAPE '\\'`;   extraBinds.push(['evt_pkg', likeContains(package_type)]); }
 
-    const rs = await evReq.query(`
+    const bindEvents = () => {
+      const r = makeReq(params);
+      extraBinds.forEach(([name, val]) => r.input(name, sql.VarChar, val));
+      return r;
+    };
+    const rs = await bindEvents().query(`
       SELECT TOP ${limit}
         [${C.OPR}]   AS event_time,
         [${C.MID}]   AS machine_id,
@@ -305,6 +321,10 @@ export default async function downtimeRoutes(app: FastifyInstance) {
       package_type: r.package_type != null ? String(r.package_type) : '',
     }));
 
-    return reply.send({ status: 'ok', data: { events, total: events.length } });
+    // `total` is the real match count, not the number of rows returned (which is capped by `limit`).
+    const cntRs = await bindEvents().query(`SELECT COUNT(*) AS n FROM ${v()} ${where} ${extra}`);
+    const total = Number((cntRs.recordset as any[])[0]?.n ?? 0);
+
+    return reply.send({ status: 'ok', data: { events, total, limit, truncated: total > events.length } });
   });
 }
