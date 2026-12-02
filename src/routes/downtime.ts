@@ -70,6 +70,53 @@ function pivotMachinesByReason(
     .slice(0, topN);
 }
 
+// Bond parameter before/after (job_bondparameter, keyed by id_job) for adjust events.
+// Only parameters whose before and after values differ are returned.
+const BOND_PARAMS: Array<[string, string]> = [
+  ['initial_force', 'Initial Force'], ['contact_force', 'Contact Force'], ['bond_time', 'Bond Time'],
+  ['bond_force', 'Bond Force'], ['bond_power', 'Bond Power'], ['scrub', 'Scrub'],
+];
+type ParamChange = { bond: '1st' | '2nd'; param: string; before: string | null; after: string | null };
+
+function bondChanges(r: Record<string, unknown>): ParamChange[] {
+  const out: ParamChange[] = [];
+  for (const [bond, suffix] of [['1st', ''], ['2nd', '2']] as const) {
+    for (const [key, label] of BOND_PARAMS) {
+      const bv = r[key + '_before' + suffix];
+      const av = r[key + '_after' + suffix];
+      const before = bv == null ? null : String(bv);
+      const after = av == null ? null : String(av);
+      if (before === after) continue;
+      out.push({ bond, param: label, before, after });
+    }
+  }
+  return out;
+}
+
+// One query for all adjust events on the page. Returns id_job -> changes (duplicates merged).
+async function bondChangesById(rows: any[]): Promise<Map<string, ParamChange[]>> {
+  const ids = [...new Set(rows.filter(r => /adjust/i.test(String(r.action ?? ''))).map(r => String(r.id_job ?? '')).filter(Boolean))];
+  const result = new Map<string, ParamChange[]>();
+  if (ids.length === 0) return result;
+  const cols = BOND_PARAMS.flatMap(([k]) => [k + '_before', k + '_after', k + '_before2', k + '_after2']);
+  // Old SQL Server (no STRING_SPLIT): query in chunks with escaped N'' literals. Ids come from the DB.
+  for (let i = 0; i < ids.length; i += 500) {
+    const inList = ids.slice(i, i + 500).map(id => "N'" + id.replace(/'/g, "''") + "'").join(',');
+    const rs = await pool.request().query(
+      'SELECT id_job, ' + cols.map(c => '[' + c + ']').join(', ') +
+      ' FROM job_bondparameter WHERE id_job IN (' + inList + ')');
+    for (const r of rs.recordset as any[]) {
+      const id = String(r.id_job ?? '');
+      const list = result.get(id) ?? [];
+      for (const c of bondChanges(r)) {
+        if (!list.some(x => x.bond === c.bond && x.param === c.param && x.before === c.before && x.after === c.after)) list.push(c);
+      }
+      result.set(id, list);
+    }
+  }
+  return result;
+}
+
 export default async function downtimeRoutes(app: FastifyInstance) {
 
   app.get<{
@@ -348,12 +395,15 @@ export default async function downtimeRoutes(app: FastifyInstance) {
         ISNULL(by_perform,by_ack) AS tech,
         ISNULL(Waiting_time,0) AS wait_min,
         DATEDIFF(MINUTE,[${C.TECH}],[${C.END}]) AS repair_min,
-        [mpc] AS die_mask, [lot_no] AS lot_no, [Package Type] AS package_type
+        [mpc] AS die_mask, [lot_no] AS lot_no, [Package Type] AS package_type,
+        [id_job] AS id_job, [action] AS action
       FROM ${v()} ${where} ${extra}
       ORDER BY [${C.OPR}] DESC
     `);
 
-    const events = (rs.recordset as any[]).map(r => ({
+    const rawRows = rs.recordset as any[];
+    const changesById = await bondChangesById(rawRows);
+    const events = rawRows.map(r => ({
       event_time:   r.event_time instanceof Date ? r.event_time.toISOString() : '',
       machine_id:   String(r.machine_id ?? ''),
       area:         String(r.area ?? ''),
@@ -366,6 +416,8 @@ export default async function downtimeRoutes(app: FastifyInstance) {
       die_mask:     r.die_mask     != null ? String(r.die_mask)     : '',
       lot_no:       r.lot_no       != null ? String(r.lot_no)       : '',
       package_type: r.package_type != null ? String(r.package_type) : '',
+      action:       String(r.action ?? ''),
+      param_changes: changesById.get(String(r.id_job ?? '')) ?? [],
     }));
 
     // `total` is the real match count, not the number of rows returned (which is capped by `limit`).
