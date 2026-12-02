@@ -53,16 +53,17 @@ function oracleMatches(r: OracleRow, f: EvtFilters): boolean {
 }
 
 function pivotMachinesByReason(
-  rows: Array<{ code_machine: string; area: string; reason: string; hours: number }>,
+  rows: Array<{ code_machine: string; area: string; reason: string; hours: number; cnt?: number }>,
   topN = 30,
 ): Record<string, unknown>[] {
   const map = new Map<string, Record<string, unknown>>();
   for (const r of rows) {
     const key = `${r.code_machine}|${r.area}`;
-    if (!map.has(key)) map.set(key, { code_machine: r.code_machine, area: r.area, total_hours: 0 });
+    if (!map.has(key)) map.set(key, { code_machine: r.code_machine, area: r.area, total_hours: 0, total_events: 0 });
     const row = map.get(key)!;
     row[r.reason]    = ((row[r.reason]    as number) || 0) + (r.hours || 0);
     row.total_hours  = ((row.total_hours  as number) || 0) + (r.hours || 0);
+    row.total_events = ((row.total_events as number) || 0) + (r.cnt || 0);
   }
   return [...map.values()]
     .sort((a, b) => (b.total_hours as number) - (a.total_hours as number))
@@ -105,7 +106,8 @@ export default async function downtimeRoutes(app: FastifyInstance) {
       makeReq(params).query(`
         SELECT [${C.MID}] AS code_machine, [${C.AREA}] AS area,
                [${reasonC}] AS reason,
-               SUM(DATEDIFF(MINUTE,[${C.TECH}],[${C.END}]))/60.0 AS hours
+               SUM(DATEDIFF(MINUTE,[${C.TECH}],[${C.END}]))/60.0 AS hours,
+               COUNT(*) AS cnt
         FROM ${v()} ${where} AND [${C.JT}] IN (${jtIn})
         AND [${reasonC}] IS NOT NULL AND [${reasonC}] != ''
         GROUP BY [${C.MID}],[${C.AREA}],[${reasonC}]
@@ -177,6 +179,7 @@ export default async function downtimeRoutes(app: FastifyInstance) {
         area: r.area,
         reason: reason_col === 'des_job' ? r.symptom : r.cause,
         hours: r.repair_min / 60,
+        cnt: 1,
       }))
       .filter(r => r.reason);
 
@@ -186,6 +189,7 @@ export default async function downtimeRoutes(app: FastifyInstance) {
         area: String(r.area ?? ''),
         reason: String(r.reason ?? ''),
         hours: Number(r.hours ?? 0),
+        cnt: Number(r.cnt ?? 0),
       })),
       ...oracleMrRows,
     ];
