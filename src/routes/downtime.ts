@@ -117,6 +117,29 @@ async function bondChangesById(rows: any[]): Promise<Map<string, ParamChange[]>>
   return result;
 }
 
+// TP / WC / Dap size (job_tpwc_data, keyed by id_job) for setup and convert events whose action is "Change TP/WC".
+type TpWc = { tp: string | null; wc: string | null; dap: string | null };
+const TPWC_JOB_TYPES = new Set(['SETUP', 'SETUP BY OPERATOR', 'CONVERT']);
+
+async function tpwcLookup(rows: any[]): Promise<Map<string, TpWc>> {
+  const ids = [...new Set(rows
+    .filter(r => TPWC_JOB_TYPES.has(String(r.job_type ?? '')) && /Change TP\/WC/i.test(String(r.action ?? '')))
+    .map(r => String(r.id_job ?? '')).filter(Boolean))];
+  const result = new Map<string, TpWc>();
+  // Chunked literal IN list (SQL Server here has no STRING_SPLIT). Ids come from the DB; quotes are escaped.
+  for (let i = 0; i < ids.length; i += 500) {
+    const inList = ids.slice(i, i + 500).map(id => "N'" + id.replace(/'/g, "''") + "'").join(',');
+    const rs = await pool.request().query(
+      'SELECT id_job, tp_value, wc_value, dap_size_value FROM job_tpwc_data WHERE id_job IN (' + inList + ')');
+    for (const r of rs.recordset as any[]) {
+      result.set(String(r.id_job ?? ''), {
+        tp: r.tp_value ?? null, wc: r.wc_value ?? null, dap: r.dap_size_value ?? null,
+      });
+    }
+  }
+  return result;
+}
+
 export default async function downtimeRoutes(app: FastifyInstance) {
 
   app.get<{
@@ -403,6 +426,7 @@ export default async function downtimeRoutes(app: FastifyInstance) {
 
     const rawRows = rs.recordset as any[];
     const changesById = await bondChangesById(rawRows);
+    const tpwcById = await tpwcLookup(rawRows);
     const events = rawRows.map(r => ({
       event_time:   r.event_time instanceof Date ? r.event_time.toISOString() : '',
       machine_id:   String(r.machine_id ?? ''),
@@ -418,6 +442,7 @@ export default async function downtimeRoutes(app: FastifyInstance) {
       package_type: r.package_type != null ? String(r.package_type) : '',
       action:       String(r.action ?? ''),
       param_changes: changesById.get(String(r.id_job ?? '')) ?? [],
+      tpwc: tpwcById.get(String(r.id_job ?? '')) ?? null,
     }));
 
     // `total` is the real match count, not the number of rows returned (which is capped by `limit`).
