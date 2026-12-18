@@ -7,7 +7,6 @@ import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import { config } from './config.js';
 import { pool } from './db.js';
-import { initReplica, startReplicaSync } from './db-sqlite.js';
 import { oracleCache } from './db-oracle.js';
 import masterRoutes      from './routes/master.js';
 import overviewRoutes    from './routes/overview.js';
@@ -42,7 +41,7 @@ await app.register(swagger, {
       { name: 'tech',        description: 'Tech performance' },
       { name: 'wb',          description: 'Wire Bond packages & report' },
       { name: 'da',          description: 'Die Attach packages & report' },
-      { name: 'wb-uph',      description: 'WB UPH monitor (SQLite central.db)' },
+      { name: 'wb-uph',      description: 'WB UPH monitor (PostgreSQL uph_central)' },
       { name: 'da-uph',      description: 'DA UPH monitor (PostgreSQL)' },
       { name: 'wvm',         description: 'WVM setup lots (Wire Bond verification)' },
       { name: 'auth',        description: 'Authentication, users & permissions' },
@@ -119,9 +118,6 @@ try {
   console.log('[db] Connected to SQL Server');
   await ensurePermissionsTable();
   console.log('[db] Auth tables ready');
-  await initReplica();
-  console.log('[db] central.db replica ready');
-  startReplicaSync();
 
   // Initialize Oracle cache (ISO/FS data)
   await oracleCache.initialize();

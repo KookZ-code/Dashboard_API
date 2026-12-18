@@ -1,10 +1,18 @@
-// WB-UPH endpoints — SQLite central.db (hourly bond-unit scan records).
-// Port of Dashboad_API_rush wb_uph_repo.rs.
-// central.db path set via CENTRAL_DB_PATH env var (local or network share path).
+// WB-UPH endpoints — PostgreSQL uph_central.uph_records (hourly bond-unit scan records).
+// Port of Dashboad_API_rush wb_uph_repo.rs. Connection: WB_PG_URL env var (see db-wb-pg.ts).
+//
+// Timestamps are read with to_char() so they come back as 'YYYY-MM-DD HH:MM:SS' text,
+// the same shape the former SQLite reads produced. This keeps the JS-side logic
+// (parseTsSecs, slot comparisons, string ordering) unchanged and avoids the pg
+// driver converting timestamp-without-timezone values through the local clock.
+// SUM/COUNT results are cast to float8 so they arrive as numbers, not bigint strings.
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import type pg from 'pg';
 import { config } from '../config.js';
-import { getSqliteDb } from '../db-sqlite.js';
+import { getWbPgPool } from '../db-wb-pg.js';
+
+type Pool = pg.Pool;
 
 // ── Shift window ────────────────────────────────────────────────────────────
 
@@ -43,10 +51,18 @@ function parseTsSecs(ts: string): number {
 // ── pkg_key SQL expression ─────────────────────────────────────────────────
 const PKG = "COALESCE(package_mpc, CASE WHEN mpc IS NOT NULL AND LENGTH(mpc)>=9 THEN package||'('||SUBSTR(mpc,7,3)||')' ELSE package END)";
 
-function buildPkgClause(f: string[]): string {
-  if (!f.length) return '';
-  const l = f.map(p=>`'${p.replace(/'/g,"''")}'`).join(',');
-  return `AND (package IN (${l}) OR ${PKG} IN (${l}))`;
+// Package filter for the summary/hourly/packages routes (comma list from ?packages=).
+// Values are passed as one text[] parameter at position $idx.
+function buildPkgClause(f: string[], idx: number): { sql: string; params: unknown[] } {
+  if (!f.length) return { sql: '', params: [] };
+  return { sql: `AND (package = ANY($${idx}) OR ${PKG} = ANY($${idx}))`, params: [f] };
+}
+
+// Single-package filter for machines/records. Uses $idx for the package value.
+function buildSinglePkgClause(pkg: string, idx: number): string {
+  return pkg.includes('(')
+    ? `AND (${PKG} = $${idx})`
+    : `AND (${PKG} = $${idx} OR (package = $${idx} AND (package_mpc IS NULL OR package_mpc LIKE $${idx} || '(%')))`;
 }
 
 // ── Reset-aware delta (mirrors delta.ts) ───────────────────────────────────
@@ -63,16 +79,18 @@ function carryoverBaseline(startSecs: number, firstTs: string, firstBonded: numb
 }
 
 // Lot carryover from a prior shift never spans more than a couple of days in
-// practice — bounding the lookback keeps this query's cost flat as central.db
+// practice — bounding the lookback keeps this query's cost flat as the table
 // grows, instead of rescanning the entire table's history on every call.
 const PRE_BASELINE_LOOKBACK_DAYS = 2;
 
-function loadPreBaselines(db: NonNullable<ReturnType<typeof getSqliteDb>>, start: string): Map<string, number> {
-  const rows = db.prepare(
+async function loadPreBaselines(pool: Pool, start: string): Promise<Map<string, number>> {
+  const { rows } = await pool.query<{machine_id:string; lot_id:string; bonded_unit:number}>(
     `SELECT machine_id, lot_id, bonded_unit FROM uph_records
-     WHERE voided=0 AND created_at < ? AND created_at >= datetime(?, '-${PRE_BASELINE_LOOKBACK_DAYS} days')
-     ORDER BY machine_id, lot_id, created_at DESC`
-  ).all(start, start) as Array<{machine_id:string; lot_id:string; bonded_unit:number}>;
+     WHERE voided=0 AND created_at < $1::timestamp
+       AND created_at >= ($1::timestamp - interval '${PRE_BASELINE_LOOKBACK_DAYS} days')
+     ORDER BY machine_id, lot_id, created_at DESC`,
+    [start]
+  );
   const m = new Map<string,number>();
   for (const r of rows) { const k=`${r.machine_id}\0${r.lot_id}`; if(!m.has(k)) m.set(k,r.bonded_unit); }
   return m;
@@ -85,7 +103,9 @@ async function authCheck(req: FastifyRequest, reply: FastifyReply) {
     await reply.code(401).send({ status:'error', error:{code:401, message:'Invalid API key'} });
 }
 const unavail = (reply: FastifyReply, msg?: string) =>
-  reply.code(503).send({ status:'unavailable', message: msg ?? 'CENTRAL_DB_PATH not configured or central.db not accessible' });
+  reply.code(503).send({ status:'unavailable', message: msg ?? 'WB_PG_URL not configured or uph_central not reachable' });
+
+const errMsg = (err: unknown) => err instanceof Error ? err.message : String(err);
 
 // ── Routes ─────────────────────────────────────────────────────────────────
 
@@ -94,17 +114,19 @@ export default async function wbUphRoutes(app: FastifyInstance): Promise<void> {
   // 1. Summary
   app.get<{Querystring:{date?:string; shift?:string; packages?:string}}>(
     '/api/v1/wb-uph/summary', {preHandler:authCheck}, async (req, reply) => {
-      const db = getSqliteDb(); if (!db) return unavail(reply);
+      const pool = getWbPgPool(); if (!pool) return unavail(reply);
       try {
         const [date, shift] = resolveShift(req.query.date, req.query.shift);
         const pkgFilter = (req.query.packages??'').split(',').map(s=>s.trim()).filter(Boolean);
         const w = shiftWindow(date, shift);
-        const pre = loadPreBaselines(db, w.start);
-        const rows = db.prepare(
-          `SELECT machine_id, lot_id, bonded_unit, created_at, uph, COALESCE(badge_no,'') AS badge_no
-           FROM uph_records WHERE voided=0 AND created_at >= ? AND created_at <= ? ${buildPkgClause(pkgFilter)}
-           ORDER BY created_at`
-        ).all(w.start, w.end) as Array<{machine_id:string; lot_id:string; bonded_unit:number; created_at:string; uph:number; badge_no:string}>;
+        const pre = await loadPreBaselines(pool, w.start);
+        const pk = buildPkgClause(pkgFilter, 3);
+        const { rows } = await pool.query<{machine_id:string; lot_id:string; bonded_unit:number; created_at:string; uph:number; badge_no:string}>(
+          `SELECT machine_id, lot_id, bonded_unit, to_char(created_at,'YYYY-MM-DD HH24:MI:SS') AS created_at, uph, COALESCE(badge_no,'') AS badge_no
+           FROM uph_records WHERE voided=0 AND created_at >= $1::timestamp AND created_at <= $2::timestamp ${pk.sql}
+           ORDER BY created_at`,
+          [w.start, w.end, ...pk.params]
+        );
 
         const startSecs = parseTsSecs(w.start);
         type G = {machine:string; bonded:number[]; firstTs:string; firstBonded:number; firstUph:number};
@@ -122,24 +144,26 @@ export default async function wbUphRoutes(app: FastifyInstance): Promise<void> {
           total += resetAwareTotal(base, g.bonded); machines.add(g.machine);
         }
         return reply.send({status:'ok', data:{total_bonded:total, active_machines:machines.size, active_operators:ops.size}});
-      } catch (err) { return unavail(reply, err instanceof Error ? err.message : String(err)); }
+      } catch (err) { return unavail(reply, errMsg(err)); }
     }
   );
 
   // 2. Hourly
   app.get<{Querystring:{date?:string; shift?:string; packages?:string}}>(
     '/api/v1/wb-uph/hourly', {preHandler:authCheck}, async (req, reply) => {
-      const db = getSqliteDb(); if (!db) return unavail(reply);
+      const pool = getWbPgPool(); if (!pool) return unavail(reply);
       try {
         const [date, shift] = resolveShift(req.query.date, req.query.shift);
         const pkgFilter = (req.query.packages??'').split(',').map(s=>s.trim()).filter(Boolean);
         const w = shiftWindow(date, shift);
-        const pre = loadPreBaselines(db, w.start);
-        const rows = db.prepare(
-          `SELECT ${PKG} AS pkg_key, machine_id, lot_id, bonded_unit, created_at, uph
-           FROM uph_records WHERE voided=0 AND created_at >= ? AND created_at <= ? ${buildPkgClause(pkgFilter)}
-           ORDER BY created_at`
-        ).all(w.start, w.end) as Array<{pkg_key:string; machine_id:string; lot_id:string; bonded_unit:number; created_at:string; uph:number}>;
+        const pre = await loadPreBaselines(pool, w.start);
+        const pk = buildPkgClause(pkgFilter, 3);
+        const { rows } = await pool.query<{pkg_key:string; machine_id:string; lot_id:string; bonded_unit:number; created_at:string; uph:number}>(
+          `SELECT ${PKG} AS pkg_key, machine_id, lot_id, bonded_unit, to_char(created_at,'YYYY-MM-DD HH24:MI:SS') AS created_at, uph
+           FROM uph_records WHERE voided=0 AND created_at >= $1::timestamp AND created_at <= $2::timestamp ${pk.sql}
+           ORDER BY created_at`,
+          [w.start, w.end, ...pk.params]
+        );
 
         const n=w.hours.length; const startSecs=parseTsSecs(w.start);
         type S={pkg:string; machine:string; lot:string; ts:string[]; bonded:number[]; firstTs:string; firstBonded:number; firstUph:number};
@@ -165,42 +189,48 @@ export default async function wbUphRoutes(app: FastifyInstance): Promise<void> {
           for (const [pkg,t] of slotTotals){if(!pkgMap.has(pkg))pkgMap.set(pkg,new Array(n).fill(0));pkgMap.get(pkg)![i]=t;}
         }
         return reply.send({status:'ok', data:{packages:Object.fromEntries(pkgMap)}});
-      } catch (err) { return unavail(reply, err instanceof Error ? err.message : String(err)); }
+      } catch (err) { return unavail(reply, errMsg(err)); }
     }
   );
 
   // 3. Packages
   app.get<{Querystring:{date?:string; shift?:string; hour?:string; packages?:string}}>(
     '/api/v1/wb-uph/packages', {preHandler:authCheck}, async (req, reply) => {
-      const db = getSqliteDb(); if (!db) return unavail(reply);
+      const pool = getWbPgPool(); if (!pool) return unavail(reply);
       try {
         const [date, shift] = resolveShift(req.query.date, req.query.shift);
         const w = shiftWindow(date, shift);
         const hour = req.query.hour !== undefined ? Number(req.query.hour) : w.hours[w.hours.length-1];
         const slotEnd = slotEndForHour(w, hour);
         const pkgFilter = (req.query.packages??'').split(',').map(s=>s.trim()).filter(Boolean);
-        const pkgClause = buildPkgClause(pkgFilter);
-        const rows = db.prepare(
-          `SELECT pkg_key, COALESCE(SUM(delta),0) AS bonded FROM (
+        const pk = buildPkgClause(pkgFilter, 8);
+        // $1..$5 feed the carryover subqueries (start/slotEnd); $6/$7 bound the main scan; $8 = package filter.
+        const { rows } = await pool.query<{pkg_key:string; bonded:number}>(
+          `SELECT pkg_key, COALESCE(SUM(delta),0)::float8 AS bonded FROM (
              SELECT ${PKG} AS pkg_key, machine_id, lot_id,
-                    MAX(0, MAX(bonded_unit) - COALESCE(
-                      (SELECT bonded_unit FROM uph_records pre WHERE pre.machine_id=main.machine_id AND pre.lot_id=main.lot_id AND pre.voided=0 AND pre.created_at < ? ORDER BY pre.created_at DESC LIMIT 1),
-                      (SELECT CASE WHEN (julianday(f.created_at)-julianday(?))>0 AND f.bonded_unit/((julianday(f.created_at)-julianday(?))*24.0)>f.uph*2 THEN f.bonded_unit ELSE 0 END
-                       FROM uph_records f WHERE f.machine_id=main.machine_id AND f.lot_id=main.lot_id AND f.voided=0 AND f.created_at >= ? AND f.created_at <= ? ORDER BY f.created_at ASC LIMIT 1)
+                    GREATEST(0, MAX(bonded_unit) - COALESCE(
+                      (SELECT bonded_unit FROM uph_records pre WHERE pre.machine_id=main.machine_id AND pre.lot_id=main.lot_id AND pre.voided=0 AND pre.created_at < $1::timestamp ORDER BY pre.created_at DESC LIMIT 1),
+                      (SELECT CASE WHEN EXTRACT(EPOCH FROM (f.created_at - $2::timestamp))>0
+                                    AND f.bonded_unit/(EXTRACT(EPOCH FROM (f.created_at - $3::timestamp))/3600.0)>f.uph*2
+                                   THEN f.bonded_unit ELSE 0 END
+                       FROM uph_records f WHERE f.machine_id=main.machine_id AND f.lot_id=main.lot_id AND f.voided=0
+                         AND f.created_at >= $4::timestamp AND f.created_at <= $5::timestamp
+                       ORDER BY f.created_at ASC LIMIT 1)
                     )) AS delta
-             FROM uph_records main WHERE voided=0 AND created_at >= ? AND created_at <= ? ${pkgClause}
+             FROM uph_records main WHERE voided=0 AND created_at >= $6::timestamp AND created_at <= $7::timestamp ${pk.sql}
              GROUP BY ${PKG}, machine_id, lot_id
-           ) GROUP BY pkg_key ORDER BY bonded DESC`
-        ).all(w.start, w.start, w.start, w.start, slotEnd, w.start, slotEnd) as Array<{pkg_key:string; bonded:number}>;
+           ) x GROUP BY pkg_key ORDER BY bonded DESC`,
+          [w.start, w.start, w.start, w.start, slotEnd, w.start, slotEnd, ...pk.params]
+        );
         return reply.send({status:'ok', data: rows.map(r=>({package:r.pkg_key, bonded:r.bonded}))});
-      } catch (err) { return unavail(reply, err instanceof Error ? err.message : String(err)); }
+      } catch (err) { return unavail(reply, errMsg(err)); }
     }
   );
 
   // 4. Machines
   app.get<{Querystring:{date?:string; shift?:string; hour?:string; package?:string}}>(
     '/api/v1/wb-uph/machines', {preHandler:authCheck}, async (req, reply) => {
-      const db = getSqliteDb(); if (!db) return unavail(reply);
+      const pool = getWbPgPool(); if (!pool) return unavail(reply);
       const pkg = req.query.package;
       if (!pkg) return reply.code(400).send({status:'error', error:{code:400, message:'package required'}});
       try {
@@ -208,16 +238,14 @@ export default async function wbUphRoutes(app: FastifyInstance): Promise<void> {
         const w = shiftWindow(date, shift);
         const hour = req.query.hour !== undefined ? Number(req.query.hour) : w.hours[w.hours.length-1];
         const slotEnd = slotEndForHour(w, hour);
-        const pre = loadPreBaselines(db, w.start);
-        const pkgClause = pkg.includes('(')
-          ? `AND (${PKG} = ?)`
-          : `AND (${PKG} = ? OR (package = ? AND (package_mpc IS NULL OR package_mpc LIKE ? || '(%')))`;
-        const pkgArgs = pkg.includes('(') ? [pkg] : [pkg, pkg, pkg];
-        const rows = db.prepare(
-          `SELECT machine_id, lot_id, bonded_unit, created_at, uph, COALESCE(badge_no,'') AS badge_no, ${PKG} AS pkg_mpc
-           FROM uph_records WHERE voided=0 AND created_at >= ? AND created_at <= ? ${pkgClause}
-           ORDER BY created_at`
-        ).all(w.start, slotEnd, ...pkgArgs) as Array<{machine_id:string; lot_id:string; bonded_unit:number; created_at:string; uph:number; badge_no:string; pkg_mpc:string}>;
+        const pre = await loadPreBaselines(pool, w.start);
+        const pkgClause = buildSinglePkgClause(pkg, 3);
+        const { rows } = await pool.query<{machine_id:string; lot_id:string; bonded_unit:number; created_at:string; uph:number; badge_no:string; pkg_mpc:string}>(
+          `SELECT machine_id, lot_id, bonded_unit, to_char(created_at,'YYYY-MM-DD HH24:MI:SS') AS created_at, uph, COALESCE(badge_no,'') AS badge_no, ${PKG} AS pkg_mpc
+           FROM uph_records WHERE voided=0 AND created_at >= $1::timestamp AND created_at <= $2::timestamp ${pkgClause}
+           ORDER BY created_at`,
+          [w.start, slotEnd, pkg]
+        );
 
         const startSecs = parseTsSecs(w.start);
         const serMap = new Map<string,{machine:string;lot:string;bonded:number[];firstTs:string;firstBonded:number;firstUph:number}>();
@@ -239,57 +267,63 @@ export default async function wbUphRoutes(app: FastifyInstance): Promise<void> {
           if(r.badge_no) a.badge=r.badge_no; if(r.pkg_mpc) a.pkgMpc=r.pkg_mpc;
           if(r.created_at>a.lastScan) a.lastScan=r.created_at; if(r.uph>0) a.uph=r.uph;
         }
-        const maxUphRows = db.prepare(
-          `SELECT machine_id, MAX(uph) AS max_uph
-           FROM uph_records WHERE voided=0 AND created_at >= datetime(?, '-1 days') AND created_at <= ? ${pkgClause}
-           GROUP BY machine_id`
-        ).all(w.start, w.end, ...pkgArgs) as Array<{machine_id:string; max_uph:number}>;
-        const maxUphMap = new Map(maxUphRows.map(r => [r.machine_id, r.max_uph]));
+        const maxUphRes = await pool.query<{machine_id:string; max_uph:number}>(
+          `SELECT machine_id, MAX(uph)::float8 AS max_uph
+           FROM uph_records WHERE voided=0 AND created_at >= ($1::timestamp - interval '1 day') AND created_at <= $2::timestamp ${pkgClause}
+           GROUP BY machine_id`,
+          [w.start, w.end, pkg]
+        );
+        const maxUphMap = new Map(maxUphRes.rows.map(r => [r.machine_id, r.max_uph]));
         const out=[...agg.entries()].map(([mid,a])=>({machine_id:mid,badge_no:a.badge,uph:a.uph,bonded_unit:a.bonded,last_scan_ts:a.lastScan||null,pkg_mpc:a.pkgMpc,max_uph:maxUphMap.get(mid)??null})).sort((a,b)=>b.bonded_unit-a.bonded_unit);
         return reply.send({status:'ok', data:out});
-      } catch (err) { return unavail(reply, err instanceof Error ? err.message : String(err)); }
+      } catch (err) { return unavail(reply, errMsg(err)); }
     }
   );
 
   // 5. Records
   app.get<{Querystring:{date?:string; shift?:string; machine_id?:string; package?:string}}>(
     '/api/v1/wb-uph/records', {preHandler:authCheck}, async (req, reply) => {
-      const db = getSqliteDb(); if (!db) return unavail(reply);
+      const pool = getWbPgPool(); if (!pool) return unavail(reply);
       const {machine_id, package:pkg} = req.query;
       if (!machine_id||!pkg) return reply.code(400).send({status:'error', error:{code:400, message:'machine_id and package required'}});
       try {
         const [date, shift] = resolveShift(req.query.date, req.query.shift);
         const w = shiftWindow(date, shift);
-        const pf = pkg.includes('(')?`AND (${PKG} = :pkg)`:`AND (${PKG} = :pkg OR (package = :pkg AND (package_mpc IS NULL OR package_mpc LIKE :pkg || '(%')))`;
-        const cur = db.prepare(
-          `SELECT created_at, lot_id, pkg, uph, bonded_unit,
+        const pf = buildSinglePkgClause(pkg, 2);
+        // $1 machine, $2 package, $3 window start, $4 window end.
+        const cur = await pool.query<any>(
+          `SELECT to_char(created_at,'YYYY-MM-DD HH24:MI:SS') AS created_at, created_at AS ts, lot_id, pkg, uph, bonded_unit,
                   CASE WHEN bonded_unit >= prevval THEN bonded_unit-prevval ELSE bonded_unit END AS delta_bonded, badge_no
            FROM (
              SELECT created_at, lot_id, ${PKG} AS pkg, uph, bonded_unit,
                     COALESCE(LAG(bonded_unit) OVER (PARTITION BY lot_id ORDER BY created_at),
-                             (SELECT bonded_unit FROM uph_records p2 WHERE p2.machine_id=:machine AND p2.lot_id=uph_records.lot_id AND p2.voided=0 AND p2.created_at<:start ORDER BY p2.created_at DESC LIMIT 1),
-                             CASE WHEN (julianday(created_at)-julianday(:start))>0 AND bonded_unit/((julianday(created_at)-julianday(:start))*24.0)>uph*2 THEN bonded_unit ELSE 0 END
+                             (SELECT p2.bonded_unit FROM uph_records p2 WHERE p2.machine_id=$1 AND p2.lot_id=uph_records.lot_id AND p2.voided=0 AND p2.created_at < $3::timestamp ORDER BY p2.created_at DESC LIMIT 1),
+                             CASE WHEN EXTRACT(EPOCH FROM (created_at - $3::timestamp))>0
+                                   AND bonded_unit/(EXTRACT(EPOCH FROM (created_at - $3::timestamp))/3600.0)>uph*2
+                                  THEN bonded_unit ELSE 0 END
                     ) AS prevval,
                     COALESCE(badge_no,'') AS badge_no
-             FROM uph_records WHERE voided=0 AND machine_id=:machine ${pf} AND created_at >= :start AND created_at <= :end
-           ) ORDER BY created_at ASC`
-        ).all({machine:machine_id, pkg, start:w.start, end:w.end}) as any[];
-        let prev = db.prepare(
-          `SELECT created_at, lot_id, ${PKG} AS pkg, uph, bonded_unit, 0 AS delta_bonded, COALESCE(badge_no,'') AS badge_no
-           FROM uph_records WHERE voided=0 AND machine_id=:machine ${pf} AND created_at < :start
-           ORDER BY created_at DESC LIMIT 5`
-        ).all({machine:machine_id, pkg, start:w.start}) as any[];
-        prev.reverse();
+             FROM uph_records WHERE voided=0 AND machine_id=$1 ${pf} AND created_at >= $3::timestamp AND created_at <= $4::timestamp
+           ) t ORDER BY ts ASC`,
+          [machine_id, pkg, w.start, w.end]
+        );
+        const prev = await pool.query<any>(
+          `SELECT to_char(created_at,'YYYY-MM-DD HH24:MI:SS') AS created_at, lot_id, ${PKG} AS pkg, uph, bonded_unit, 0 AS delta_bonded, COALESCE(badge_no,'') AS badge_no
+           FROM uph_records WHERE voided=0 AND machine_id=$1 ${pf} AND created_at < $3::timestamp
+           ORDER BY created_at DESC LIMIT 5`,
+          [machine_id, pkg, w.start]
+        );
+        prev.rows.reverse();
         const map = (r:any) => ({created_at:r.created_at, lot_id:r.lot_id, package_mpc:(r.pkg??'').trim(), uph:r.uph, bonded_unit:r.bonded_unit, delta_bonded:r.delta_bonded, badge_no:r.badge_no});
-        return reply.send({status:'ok', data:{current:cur.map(map), prev_tail:prev.map(map)}});
-      } catch (err) { return unavail(reply, err instanceof Error ? err.message : String(err)); }
+        return reply.send({status:'ok', data:{current:cur.rows.map(map), prev_tail:prev.rows.map(map)}});
+      } catch (err) { return unavail(reply, errMsg(err)); }
     }
   );
 
   // 6. Monitor
   app.get<{Querystring:{date?:string; shift?:string}}>(
     '/api/v1/wb-uph/monitor', {preHandler:authCheck}, async (req, reply) => {
-      const db = getSqliteDb(); if (!db) return unavail(reply);
+      const pool = getWbPgPool(); if (!pool) return unavail(reply);
       try {
         const [date, shift] = resolveShift(req.query.date, req.query.shift);
         const w = shiftWindow(date, shift);
@@ -298,28 +332,30 @@ export default async function wbUphRoutes(app: FastifyInstance): Promise<void> {
         const nowSecs = Math.floor(now.getTime()/1000);
         const THRESHOLD_MIN = 120;
 
-        const active = db.prepare(
-          `SELECT machine_id, MAX(created_at) AS last_scan_ts,
-                  COALESCE((SELECT ${PKG} FROM uph_records r2 WHERE r2.machine_id=r1.machine_id AND r2.voided=0 AND r2.created_at >= ? AND r2.created_at <= ? ORDER BY r2.created_at DESC LIMIT 1),'') AS package
-           FROM uph_records r1 WHERE voided=0 AND created_at >= ? AND created_at <= ? GROUP BY machine_id`
-        ).all(w.start, w.end, w.start, w.end) as Array<{machine_id:string; last_scan_ts:string; package:string}>;
-        const activeIds = new Set(active.map(r=>r.machine_id));
+        const active = await pool.query<{machine_id:string; last_scan_ts:string; package:string}>(
+          `SELECT r1.machine_id, to_char(MAX(r1.created_at),'YYYY-MM-DD HH24:MI:SS') AS last_scan_ts,
+                  COALESCE((SELECT ${PKG} FROM uph_records r2 WHERE r2.machine_id=r1.machine_id AND r2.voided=0 AND r2.created_at >= $1::timestamp AND r2.created_at <= $2::timestamp ORDER BY r2.created_at DESC LIMIT 1),'') AS package
+           FROM uph_records r1 WHERE r1.voided=0 AND r1.created_at >= $1::timestamp AND r1.created_at <= $2::timestamp GROUP BY r1.machine_id`,
+          [w.start, w.end]
+        );
+        const activeIds = new Set(active.rows.map(r=>r.machine_id));
 
         const lookback = `${w.start.slice(0,10)} 00:00:00`;
-        const nodata = db.prepare(
-          `SELECT machine_id, COALESCE((SELECT ${PKG} FROM uph_records r2 WHERE r2.machine_id=r1.machine_id AND r2.voided=0 ORDER BY r2.created_at DESC LIMIT 1),'') AS package
-           FROM uph_records r1 WHERE voided=0 AND created_at >= ? AND created_at < ? GROUP BY machine_id`
-        ).all(lookback, w.start) as Array<{machine_id:string; package:string}>;
+        const nodata = await pool.query<{machine_id:string; package:string}>(
+          `SELECT r1.machine_id, COALESCE((SELECT ${PKG} FROM uph_records r2 WHERE r2.machine_id=r1.machine_id AND r2.voided=0 ORDER BY r2.created_at DESC LIMIT 1),'') AS package
+           FROM uph_records r1 WHERE r1.voided=0 AND r1.created_at >= $1::timestamp AND r1.created_at < $2::timestamp GROUP BY r1.machine_id`,
+          [lookback, w.start]
+        );
 
-        const rows: any[] = active.map(r=>{const sm=Math.round((nowSecs-parseTsSecs(r.last_scan_ts))/60);return{machine_id:r.machine_id,package:r.package,last_scan_ts:r.last_scan_ts,since_min:sm,status:sm<=THRESHOLD_MIN?'active':'stale'};});
-        for (const r of nodata) {
+        const rows: any[] = active.rows.map(r=>{const sm=Math.round((nowSecs-parseTsSecs(r.last_scan_ts))/60);return{machine_id:r.machine_id,package:r.package,last_scan_ts:r.last_scan_ts,since_min:sm,status:sm<=THRESHOLD_MIN?'active':'stale'};});
+        for (const r of nodata.rows) {
           if(activeIds.has(r.machine_id)) continue;
           rows.push({machine_id:r.machine_id,package:r.package,last_scan_ts:null,since_min:null,status:'no_data'});
         }
         const ord=(s:string)=>s==='no_data'?0:s==='stale'?1:2;
         rows.sort((a,b)=>{const d=ord(a.status)-ord(b.status);return d!==0?d:(b.since_min??9999)-(a.since_min??9999);});
         return reply.send({status:'ok', data:{rows, as_of:asOf, threshold_min:THRESHOLD_MIN}});
-      } catch (err) { return unavail(reply, err instanceof Error ? err.message : String(err)); }
+      } catch (err) { return unavail(reply, errMsg(err)); }
     }
   );
 }
