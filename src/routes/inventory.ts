@@ -36,7 +36,8 @@ export default async function inventoryRoutes(app: FastifyInstance) {
         ORDER BY [id_operation],[code_machine]
       `);
 
-      let rows = rs.recordset as any[];
+      // Same WB dual-head rule as /api/v1/inventory: this is the endpoint the Inventory page uses via /api/inventory.
+      let rows = dropDualHeadMain(rs.recordset as any[]);
       if (area) rows = rows.filter(r => r.id_operation === area);
       if (ko)   rows = rows.filter(r => r.flag_key == 1);
 
