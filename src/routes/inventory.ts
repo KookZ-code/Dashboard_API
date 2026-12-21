@@ -6,6 +6,19 @@ import { authPreHandler, C } from '../helpers.js';
 const mt = () => config.machineTable;
 const v  = () => config.view;
 
+// WB only: a bare machine id is dropped when an L/R head of the same id exists in the same area.
+function dropDualHeadMain(rows: any[]): any[] {
+  const area = (r: any) => String(r.id_operation ?? '').trim();
+  const ids = new Set(rows.filter(r => area(r) === 'WB').map(r => String(r.code_machine ?? '').trim()));
+  return rows.filter(r => {
+    if (area(r) !== 'WB') return true;
+    const id = String(r.code_machine ?? '').trim();
+    if (/[LR]$/.test(id)) return true;
+    const hasHead = ids.has(id + 'L') || ids.has(id + 'R') || ids.has(id + '_L') || ids.has(id + '_R');
+    return !hasHead;
+  });
+}
+
 export default async function inventoryRoutes(app: FastifyInstance) {
 
   app.get<{ Querystring: { area?: string; key_only?: string } }>(
@@ -123,7 +136,8 @@ export default async function inventoryRoutes(app: FastifyInstance) {
       const dtMap  = new Map((dtRs.recordset  as any[]).map(r => [String(r.code_machine), r]));
       const pkgMap = new Map((pkgRs.recordset as any[]).map(r => [String(r.code_machine), r]));
 
-      let rows = mcRs.recordset as any[];
+      // Dual-head machines (WB): a base such as "W/B # 417" with "417L" / "417R" is counted as its heads only.
+      let rows = dropDualHeadMain(mcRs.recordset as any[]);
       if (ko) rows = rows.filter(r => r.flag_key == 1);
 
       const machines = rows.map(r => {
