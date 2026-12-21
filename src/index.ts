@@ -31,6 +31,13 @@ const app = Fastify({ logger: true });
 await app.register(swagger, {
   openapi: {
     info: { title: 'Dashboard API', version: '1.0.0', description: 'EMH Dashboard API — MSSQL / SQLite / PostgreSQL' },
+    // API key for "Authorize" in Swagger UI. Sent as the X-API-Key header, same as authPreHandler expects.
+    components: {
+      securitySchemes: {
+        ApiKeyAuth: { type: 'apiKey', in: 'header', name: 'X-API-Key' },
+      },
+    },
+    security: [{ ApiKeyAuth: [] }],
     tags: [
       { name: 'health',      description: 'Health check' },
       { name: 'master',      description: 'Machine & area master data' },
